@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * Nightscoop High-Performance WebSocket Multiplayer Relay Server v2.0
+ * Nightscoop High-Performance WebSocket Multiplayer Relay Server v2.1
  * - Zero database, zero Firebase, zero daily quota
  * - Ultra-low latency: TCP_NODELAY, TCP KeepAlive, compression OFF, O(1) room routing
  * - Anti-freeze backpressure:
@@ -10,6 +10,29 @@
  * - Debounced cached lobby broadcasts (zero ROOMS storm)
  * - Per-socket rate limiting, per-IP connection guard, fast zombie-socket cleanup
  * - Graceful shutdown & live /health metrics
+ *
+ * Protocol (100% compatible with CustomRelayTransport.kt):
+ *   Client -> Server:
+ *     LIST
+ *     CREATE|<roomCode>|<hostName>|<night>|<passwordHash>
+ *     JOIN|<roomCode>|<guestName>|<passwordHash>
+ *     W|<roomCode>|<worldPayload>
+ *     I|<roomCode>|<inputPayload>
+ *     V|<roomCode>|<seq>|<voicePayload>
+ *     LV|<roomCode>
+ *     PING
+ *
+ *   Server -> Client:
+ *     ROOMS|<code,hostName,night,hasPw,p2Connected;...>
+ *     CREATE_OK|<roomCode>
+ *     CREATE_ERR|<roomCode>|<reason>
+ *     JOIN_OK|<roomCode>|<guestName>
+ *     JOIN_ERR|<roomCode>|<reason>
+ *     W|<roomCode>|<worldPayload>
+ *     I|<roomCode>|<inputPayload>
+ *     V|<roomCode>|<seq>|<voicePayload>
+ *     LV|<roomCode>|<H|G>
+ *     PONG
  */
 
 const http = require('http');
@@ -22,18 +45,18 @@ const MAX_CLIENTS_PER_IP = parseInt(process.env.MAX_CLIENTS_PER_IP || '20', 10);
 const MAX_PAYLOAD_BYTES = 16 * 1024;           // 16 KB hard frame cap
 const ROOM_IDLE_TTL_MS = 10 * 60 * 1000;       // 10 min solo idle timeout
 const HEARTBEAT_INTERVAL_MS = 15 * 1000;       // Fast dead-mobile detection
-const FLUSH_INTERVAL_MS = 25;                  // Flush coalesced W/I packets
+const FLUSH_INTERVAL_MS = 16;                  // Flush coalesced W/I packets (~60 Hz max)
 const ROOMS_BROADCAST_DEBOUNCE_MS = 150;       // Avoid lobby broadcast storms
 
-// Backpressure thresholds (bytes)
-const REALTIME_IMMEDIATE_LIMIT = 6 * 1024;     // Send W/I instantly if buffer <= 6 KB
-const VOICE_IMMEDIATE_LIMIT = 12 * 1024;       // Send V instantly if buffer <= 12 KB
+// Backpressure thresholds (bytes) - keep W/I strictly prioritized over V
+const REALTIME_IMMEDIATE_LIMIT = 24 * 1024;    // Send W/I instantly if buffer <= 24 KB
+const VOICE_IMMEDIATE_LIMIT = 8 * 1024;        // Voice yields first if buffer > 8 KB
 const LOBBY_SEND_LIMIT = 16 * 1024;            // Skip ROOMS push for saturated clients
 const SLOW_CLIENT_DROP_LIMIT = 256 * 1024;     // Disconnect completely frozen sockets
 
 // Per-socket rate limits (packets per 1-second window)
 const RATE_LIMIT_WINDOW_MS = 1000;
-const MAX_REALTIME_PER_SEC = 35;               // W or I (normal game sends ~10 Hz)
+const MAX_REALTIME_PER_SEC = 60;               // W or I (~16-20 Hz stream + critical door bursts)
 const MAX_VOICE_PER_SEC = 45;                  // V (normal voice sends ~10-20 Hz)
 const MAX_CTRL_PER_SEC = 10;                   // LIST / CREATE / JOIN / LV / PING
 
@@ -313,7 +336,7 @@ const server = http.createServer((req, res) => {
     res.end(
       JSON.stringify({
         ok: true,
-        version: '2.0.0',
+        version: '2.1.0',
         rooms: rooms.size,
         playingRooms,
         clients: wss ? wss.clients.size : 0,
@@ -536,7 +559,7 @@ wss.on('connection', (ws, req) => {
   ws.on('error', () => cleanupSocket(ws));
 });
 
-// --- Coalesced State Flush Loop (25ms) ---
+// --- Coalesced State Flush Loop (16ms) ---
 const flushTimer = setInterval(() => {
   if (roomsWithPending.size === 0) return;
   for (const room of roomsWithPending) {
@@ -633,5 +656,5 @@ process.on('unhandledRejection', (err) => {
 });
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`Nightscoop Relay Server v2.0 listening on port ${PORT} (no Firebase, no quota)`);
+  console.log(`Nightscoop Relay Server v2.1 listening on port ${PORT} (no Firebase, no quota)`);
 });
