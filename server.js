@@ -1,38 +1,10 @@
 'use strict';
 
 /**
- * Nightscoop High-Performance WebSocket Multiplayer Relay Server v2.1
+ * Nightscoop High-Performance WebSocket Multiplayer Directory & Relay Server v2.2
  * - Zero database, zero Firebase, zero daily quota
+ * - P2P-first directory & STUN signaling (EP), with transparent W/I/V fallback
  * - Ultra-low latency: TCP_NODELAY, TCP KeepAlive, compression OFF, O(1) room routing
- * - Anti-freeze backpressure:
- *     * World (W) & Input (I): immediate send when clear; latest-only coalescing when peer stalls
- *     * Voice (V): immediate send when clear; drop stale frames instead of queueing lag
- * - Debounced cached lobby broadcasts (zero ROOMS storm)
- * - Per-socket rate limiting, per-IP connection guard, fast zombie-socket cleanup
- * - Graceful shutdown & live /health metrics
- *
- * Protocol (100% compatible with CustomRelayTransport.kt):
- *   Client -> Server:
- *     LIST
- *     CREATE|<roomCode>|<hostName>|<night>|<passwordHash>
- *     JOIN|<roomCode>|<guestName>|<passwordHash>
- *     W|<roomCode>|<worldPayload>
- *     I|<roomCode>|<inputPayload>
- *     V|<roomCode>|<seq>|<voicePayload>
- *     LV|<roomCode>
- *     PING
- *
- *   Server -> Client:
- *     ROOMS|<code,hostName,night,hasPw,p2Connected;...>
- *     CREATE_OK|<roomCode>
- *     CREATE_ERR|<roomCode>|<reason>
- *     JOIN_OK|<roomCode>|<guestName>
- *     JOIN_ERR|<roomCode>|<reason>
- *     W|<roomCode>|<worldPayload>
- *     I|<roomCode>|<inputPayload>
- *     V|<roomCode>|<seq>|<voicePayload>
- *     LV|<roomCode>|<H|G>
- *     PONG
  */
 
 const http = require('http');
@@ -40,7 +12,7 @@ const { WebSocketServer, WebSocket } = require('ws');
 
 // --- Tunable Configuration ---
 const PORT = parseInt(process.env.PORT || '8080', 10);
-const MAX_ROOMS = parseInt(process.env.MAX_ROOMS || '2000', 10);
+const MAX_ROOMS = parseInt(process.env.MAX_ROOMS || '10000', 10);
 const MAX_CLIENTS_PER_IP = parseInt(process.env.MAX_CLIENTS_PER_IP || '20', 10);
 const MAX_PAYLOAD_BYTES = 16 * 1024;           // 16 KB hard frame cap
 const ROOM_IDLE_TTL_MS = 10 * 60 * 1000;       // 10 min solo idle timeout
@@ -56,27 +28,22 @@ const SLOW_CLIENT_DROP_LIMIT = 256 * 1024;     // Disconnect completely frozen s
 
 // Per-socket rate limits (packets per 1-second window)
 const RATE_LIMIT_WINDOW_MS = 1000;
-const MAX_REALTIME_PER_SEC = 60;               // W or I (~16-20 Hz stream + critical door bursts)
-const MAX_VOICE_PER_SEC = 45;                  // V (normal voice sends ~10-20 Hz)
-const MAX_CTRL_PER_SEC = 10;                   // LIST / CREATE / JOIN / LV / PING
+const MAX_REALTIME_PER_SEC = 60;
+const MAX_VOICE_PER_SEC = 45;
+const MAX_CTRL_PER_SEC = 10;
 
 const SEND_OPTS = { binary: false, compress: false, fin: true };
 
 // --- Runtime State ---
-/** @type {Map<string, Room>} */
 const rooms = new Map();
-/** @type {Set<WebSocket>} */
 const lobbySubscribers = new Set();
-/** @type {Map<string, number>} */
 const ipConnectionCount = new Map();
-/** @type {Set<Room>} */
 const roomsWithPending = new Set();
 
 let roomsDirty = true;
 let cachedRoomsPayload = 'ROOMS|';
 let roomsBroadcastTimer = null;
 
-// Lightweight telemetry for /health
 const stats = {
   droppedVoice: 0,
   coalescedState: 0,
@@ -85,7 +52,6 @@ const stats = {
   totalConnections: 0,
 };
 
-// --- Helpers ---
 function sanitize(raw, maxLen = 24) {
   return String(raw || '')
     .replace(/[|;,\r\n]/g, ' ')
@@ -129,7 +95,7 @@ function safeSendVoice(ws, msg) {
   }
   if (ws.bufferedAmount > VOICE_IMMEDIATE_LIMIT) {
     stats.droppedVoice++;
-    return false; // Never queue stale live voice frames
+    return false;
   }
   try {
     ws.send(msg, SEND_OPTS);
@@ -154,13 +120,10 @@ function sendOrCoalesceState(room, isHostTarget, msg) {
     else room.pendingWorld = null;
     try {
       target.send(msg, SEND_OPTS);
-    } catch {
-      // Ignore closed socket race
-    }
+    } catch {}
     return;
   }
 
-  // Peer socket momentarily busy: keep ONLY the latest packet (zero lag backlog!)
   if (isHostTarget) {
     if (room.pendingInput !== null) stats.coalescedState++;
     room.pendingInput = msg;
@@ -200,7 +163,6 @@ function checkRateLimit(ws, bucket) {
   return true;
 }
 
-// --- Lobby Rooms Cache & Debounced Broadcast ---
 function getRoomsPayload() {
   if (!roomsDirty) return cachedRoomsPayload;
   const entries = [];
@@ -243,7 +205,6 @@ function scheduleBroadcastRooms() {
   if (typeof roomsBroadcastTimer.unref === 'function') roomsBroadcastTimer.unref();
 }
 
-// --- Room Lifecycle ---
 function destroyRoom(room, notifyGuest) {
   if (!room || room.closed) return;
   room.closed = true;
@@ -310,12 +271,9 @@ function forceDisconnect(ws) {
   cleanupSocket(ws);
   try {
     ws.terminate();
-  } catch {
-    // Ignore
-  }
+  } catch {}
 }
 
-// --- HTTP Server (/health) ---
 const server = http.createServer((req, res) => {
   const path = (req.url || '').split('?')[0];
   if (path === '/health' || path === '/') {
@@ -336,7 +294,8 @@ const server = http.createServer((req, res) => {
     res.end(
       JSON.stringify({
         ok: true,
-        version: '2.1.0',
+        version: '2.2.0',
+        mode: 'directory-signaling-first',
         rooms: rooms.size,
         playingRooms,
         clients: wss ? wss.clients.size : 0,
@@ -355,11 +314,10 @@ const server = http.createServer((req, res) => {
 server.keepAliveTimeout = 65000;
 server.headersTimeout = 66000;
 
-// --- WebSocket Server ---
 const wss = new WebSocketServer({
   server,
   maxPayload: MAX_PAYLOAD_BYTES,
-  perMessageDeflate: false, // Zero CPU compression overhead
+  perMessageDeflate: false,
   clientTracking: true,
   backlog: 511,
 });
@@ -376,7 +334,6 @@ wss.on('connection', (ws, req) => {
     return;
   }
 
-  // Low-latency socket tuning
   if (req && req.socket) {
     if (typeof req.socket.setNoDelay === 'function') req.socket.setNoDelay(true);
     if (typeof req.socket.setKeepAlive === 'function') req.socket.setKeepAlive(true, 10000);
@@ -404,15 +361,15 @@ wss.on('connection', (ws, req) => {
 
   ws.on('message', (data, isBinary) => {
     ws._isAlive = true;
-    if (isBinary) return; // Text-only protocol
+    if (isBinary) return;
 
     const text = typeof data === 'string' ? data : data.toString('utf8');
     if (!text) return;
 
     const c0 = text.charCodeAt(0);
 
-    // Hot path 1: W (World state: Host -> Guest) — O(1), zero regex/split/upper
-    if (c0 === 87 /* 'W' */ && text.charCodeAt(1) === 124 /* '|' */) {
+    // Hot path 1: W (World state: Host -> Guest)
+    if (c0 === 87 && text.charCodeAt(1) === 124) {
       const room = ws._room;
       if (!room || room.closed || ws._role !== 'H') return;
       if (!checkRateLimit(ws, 'rt')) return;
@@ -421,8 +378,8 @@ wss.on('connection', (ws, req) => {
       return;
     }
 
-    // Hot path 2: I (Guest Input: Guest -> Host) — O(1), zero regex/split/upper
-    if (c0 === 73 /* 'I' */ && text.charCodeAt(1) === 124 /* '|' */) {
+    // Hot path 2: I (Guest Input: Guest -> Host)
+    if (c0 === 73 && text.charCodeAt(1) === 124) {
       const room = ws._room;
       if (!room || room.closed || ws._role !== 'G') return;
       if (!checkRateLimit(ws, 'rt')) return;
@@ -431,21 +388,28 @@ wss.on('connection', (ws, req) => {
       return;
     }
 
-    // Hot path 3: V (Live Voice: peer <-> peer) — O(1), drop if stale
-    if (c0 === 86 /* 'V' */ && text.charCodeAt(1) === 124 /* '|' */) {
+    // Hot path 3: V (Live Voice / P2P signaling compat)
+    if (c0 === 86 && text.charCodeAt(1) === 124) {
       const room = ws._room;
       if (!room || room.closed) return;
       if (!checkRateLimit(ws, 'v')) return;
       room.lastActivityMs = Date.now();
-      if (ws._role === 'H') {
-        safeSendVoice(room.guest, text);
-      } else if (ws._role === 'G') {
-        safeSendVoice(room.host, text);
-      }
+      if (ws._role === 'H') safeSendVoice(room.guest, text);
+      else if (ws._role === 'G') safeSendVoice(room.host, text);
       return;
     }
 
-    // Control messages
+    // Hot path 4: EP (Direct P2P STUN endpoint signaling)
+    if (c0 === 69 && text.charCodeAt(1) === 80 && text.charCodeAt(2) === 124) {
+      const room = ws._room;
+      if (!room || room.closed) return;
+      if (!checkRateLimit(ws, 'ctrl')) return;
+      room.lastActivityMs = Date.now();
+      if (ws._role === 'H') safeSend(room.guest, text);
+      else if (ws._role === 'G') safeSend(room.host, text);
+      return;
+    }
+
     if (!checkRateLimit(ws, 'ctrl')) return;
 
     const firstSep = text.indexOf('|');
@@ -559,7 +523,6 @@ wss.on('connection', (ws, req) => {
   ws.on('error', () => cleanupSocket(ws));
 });
 
-// --- Coalesced State Flush Loop (16ms) ---
 const flushTimer = setInterval(() => {
   if (roomsWithPending.size === 0) return;
   for (const room of roomsWithPending) {
@@ -576,9 +539,7 @@ const flushTimer = setInterval(() => {
         room.pendingWorld = null;
         try {
           g.send(msg, SEND_OPTS);
-        } catch {
-          // Ignore
-        }
+        } catch {}
       }
     }
     if (room.pendingInput !== null) {
@@ -590,9 +551,7 @@ const flushTimer = setInterval(() => {
         room.pendingInput = null;
         try {
           h.send(msg, SEND_OPTS);
-        } catch {
-          // Ignore
-        }
+        } catch {}
       }
     }
     if (room.pendingWorld === null && room.pendingInput === null) {
@@ -602,7 +561,6 @@ const flushTimer = setInterval(() => {
 }, FLUSH_INTERVAL_MS);
 flushTimer.unref();
 
-// --- Heartbeat & Room Hygiene Loop (15s) ---
 const heartbeatTimer = setInterval(() => {
   const now = Date.now();
   for (const ws of wss.clients) {
@@ -627,7 +585,6 @@ const heartbeatTimer = setInterval(() => {
 }, HEARTBEAT_INTERVAL_MS);
 heartbeatTimer.unref();
 
-// --- Safety & Graceful Shutdown ---
 function shutdown(signal) {
   console.log(`Received ${signal}, shutting down cleanly...`);
   clearInterval(flushTimer);
@@ -656,5 +613,5 @@ process.on('unhandledRejection', (err) => {
 });
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`Nightscoop Relay Server v2.1 listening on port ${PORT} (no Firebase, no quota)`);
+  console.log(`Nightscoop Directory & Signaling Server v2.2 listening on port ${PORT} (P2P-first, no quota)`);
 });
