@@ -1,10 +1,39 @@
 'use strict';
 
 /**
- * Nightscoop High-Performance WebSocket Multiplayer Directory & Relay Server v2.2
+ * KRONOS-7 High-Performance WebSocket Multiplayer Relay Server v3.0 (4-Player Co-op)
  * - Zero database, zero Firebase, zero daily quota
- * - P2P-first directory & STUN signaling (EP), with transparent W/I/V fallback
+ * - Up to 4 players per room (Host = Slot 1, Guests = Slots 2, 3, 4)
  * - Ultra-low latency: TCP_NODELAY, TCP KeepAlive, compression OFF, O(1) room routing
+ * - Anti-freeze backpressure:
+ *     * World (W): per-guest latest-only coalescing when a guest stalls
+ *     * Input (I): per-guest-slot latest-only coalescing toward Host
+ *     * Voice (V): immediate peer fan-out in room; drop stale frames instead of queueing lag
+ * - Debounced cached lobby broadcasts (zero ROOMS storm)
+ * - Per-socket rate limiting, per-IP connection guard, fast zombie-socket cleanup
+ *
+ * Protocol (compatible with CustomRelayTransport.kt):
+ *   Client -> Server:
+ *     LIST
+ *     CREATE|<roomCode>|<hostName>|<night>|<passwordHash>
+ *     JOIN|<roomCode>|<guestName>|<passwordHash>
+ *     W|<roomCode>|<worldPayload>
+ *     I|<roomCode>|<inputPayload>
+ *     V|<roomCode>|<seq>|<slot>|<voicePayload>
+ *     LV|<roomCode>
+ *     PING
+ *
+ *   Server -> Client:
+ *     ROOMS|<code,hostName,night,hasPw,playerCount,maxPlayers;...>
+ *     CREATE_OK|<roomCode>
+ *     CREATE_ERR|<roomCode>|<reason>
+ *     JOIN_OK|<roomCode>|<guestName>|<slotId>
+ *     JOIN_ERR|<roomCode>|<reason>
+ *     W|<roomCode>|<worldPayload>
+ *     I|<roomCode>|<inputPayload>
+ *     V|<roomCode>|<seq>|<slot>|<voicePayload>
+ *     LV|<roomCode>|<H|G>|<slotId>
+ *     PONG
  */
 
 const http = require('http');
@@ -13,7 +42,9 @@ const { WebSocketServer, WebSocket } = require('ws');
 // --- Tunable Configuration ---
 const PORT = parseInt(process.env.PORT || '8080', 10);
 const MAX_ROOMS = parseInt(process.env.MAX_ROOMS || '10000', 10);
-const MAX_CLIENTS_PER_IP = parseInt(process.env.MAX_CLIENTS_PER_IP || '20', 10);
+const MAX_PLAYERS_PER_ROOM = 4;
+const GUEST_SLOTS = [2, 3, 4];
+const MAX_CLIENTS_PER_IP = parseInt(process.env.MAX_CLIENTS_PER_IP || '24', 10);
 const MAX_PAYLOAD_BYTES = 16 * 1024;           // 16 KB hard frame cap
 const ROOM_IDLE_TTL_MS = 10 * 60 * 1000;       // 10 min solo idle timeout
 const HEARTBEAT_INTERVAL_MS = 15 * 1000;       // Fast dead-mobile detection
@@ -28,22 +59,27 @@ const SLOW_CLIENT_DROP_LIMIT = 256 * 1024;     // Disconnect completely frozen s
 
 // Per-socket rate limits (packets per 1-second window)
 const RATE_LIMIT_WINDOW_MS = 1000;
-const MAX_REALTIME_PER_SEC = 60;
-const MAX_VOICE_PER_SEC = 45;
-const MAX_CTRL_PER_SEC = 10;
+const MAX_REALTIME_PER_SEC = 65;               // W or I (~20 Hz stream + bursts)
+const MAX_VOICE_PER_SEC = 45;                  // V
+const MAX_CTRL_PER_SEC = 12;                   // LIST / CREATE / JOIN / LV / PING
 
 const SEND_OPTS = { binary: false, compress: false, fin: true };
 
 // --- Runtime State ---
+/** @type {Map<string, object>} */
 const rooms = new Map();
+/** @type {Set<WebSocket>} */
 const lobbySubscribers = new Set();
+/** @type {Map<string, number>} */
 const ipConnectionCount = new Map();
+/** @type {Set<object>} */
 const roomsWithPending = new Set();
 
 let roomsDirty = true;
 let cachedRoomsPayload = 'ROOMS|';
 let roomsBroadcastTimer = null;
 
+// Lightweight telemetry for /health
 const stats = {
   droppedVoice: 0,
   coalescedState: 0,
@@ -52,6 +88,7 @@ const stats = {
   totalConnections: 0,
 };
 
+// --- Helpers ---
 function sanitize(raw, maxLen = 24) {
   return String(raw || '')
     .replace(/[|;,\r\n]/g, ' ')
@@ -69,6 +106,20 @@ function getClientIp(req) {
     return fwd.split(',')[0].trim().slice(0, 64);
   }
   return (req && req.socket && req.socket.remoteAddress) || 'unknown';
+}
+
+function countOpenGuests(room) {
+  let count = 0;
+  for (const [slot, g] of room.guests.entries()) {
+    if (g && g.readyState === WebSocket.OPEN) {
+      count++;
+    } else {
+      room.guests.delete(slot);
+      room.pendingWorlds.delete(slot);
+      room.pendingInputs.delete(slot);
+    }
+  }
+  return count;
 }
 
 function safeSend(ws, msg) {
@@ -95,7 +146,7 @@ function safeSendVoice(ws, msg) {
   }
   if (ws.bufferedAmount > VOICE_IMMEDIATE_LIMIT) {
     stats.droppedVoice++;
-    return false;
+    return false; // Never queue stale live voice frames
   }
   try {
     ws.send(msg, SEND_OPTS);
@@ -105,8 +156,35 @@ function safeSendVoice(ws, msg) {
   }
 }
 
-function sendOrCoalesceState(room, isHostTarget, msg) {
-  const target = isHostTarget ? room.host : room.guest;
+function sendOrCoalesceWorldToGuests(room, msg) {
+  for (const [slot, target] of room.guests.entries()) {
+    if (!target || target.readyState !== WebSocket.OPEN) {
+      room.guests.delete(slot);
+      room.pendingWorlds.delete(slot);
+      continue;
+    }
+    if (target.bufferedAmount > SLOW_CLIENT_DROP_LIMIT) {
+      stats.kickedSlow++;
+      forceDisconnect(target);
+      continue;
+    }
+    if (target.bufferedAmount <= REALTIME_IMMEDIATE_LIMIT) {
+      room.pendingWorlds.delete(slot);
+      try {
+        target.send(msg, SEND_OPTS);
+      } catch {
+        // Ignore closed socket race
+      }
+    } else {
+      if (room.pendingWorlds.has(slot)) stats.coalescedState++;
+      room.pendingWorlds.set(slot, msg);
+      roomsWithPending.add(room);
+    }
+  }
+}
+
+function sendOrCoalesceInputToHost(room, slot, msg) {
+  const target = room.host;
   if (!target || target.readyState !== WebSocket.OPEN) return;
 
   if (target.bufferedAmount > SLOW_CLIENT_DROP_LIMIT) {
@@ -116,21 +194,17 @@ function sendOrCoalesceState(room, isHostTarget, msg) {
   }
 
   if (target.bufferedAmount <= REALTIME_IMMEDIATE_LIMIT) {
-    if (isHostTarget) room.pendingInput = null;
-    else room.pendingWorld = null;
+    room.pendingInputs.delete(slot);
     try {
       target.send(msg, SEND_OPTS);
-    } catch {}
+    } catch {
+      // Ignore closed socket race
+    }
     return;
   }
 
-  if (isHostTarget) {
-    if (room.pendingInput !== null) stats.coalescedState++;
-    room.pendingInput = msg;
-  } else {
-    if (room.pendingWorld !== null) stats.coalescedState++;
-    room.pendingWorld = msg;
-  }
+  if (room.pendingInputs.has(slot)) stats.coalescedState++;
+  room.pendingInputs.set(slot, msg);
   roomsWithPending.add(room);
 }
 
@@ -163,17 +237,20 @@ function checkRateLimit(ws, bucket) {
   return true;
 }
 
+// --- Lobby Rooms Cache & Debounced Broadcast ---
 function getRoomsPayload() {
   if (!roomsDirty) return cachedRoomsPayload;
   const entries = [];
   for (const room of rooms.values()) {
     if (!room.host || room.host.readyState !== WebSocket.OPEN) continue;
+    const playerCount = 1 + countOpenGuests(room);
     entries.push(
       room.code + ',' +
       room.hostName + ',' +
       room.night + ',' +
       (room.passwordHash ? '1' : '0') + ',' +
-      (room.guest && room.guest.readyState === WebSocket.OPEN ? '1' : '0')
+      playerCount + ',' +
+      MAX_PLAYERS_PER_ROOM
     );
   }
   cachedRoomsPayload = entries.length > 0 ? 'ROOMS|' + entries.join(';') : 'ROOMS|';
@@ -205,28 +282,31 @@ function scheduleBroadcastRooms() {
   if (typeof roomsBroadcastTimer.unref === 'function') roomsBroadcastTimer.unref();
 }
 
-function destroyRoom(room, notifyGuest) {
+// --- Room Lifecycle ---
+function destroyRoom(room, notifyGuests) {
   if (!room || room.closed) return;
   room.closed = true;
-  room.pendingWorld = null;
-  room.pendingInput = null;
+  room.pendingWorlds.clear();
+  room.pendingInputs.clear();
   roomsWithPending.delete(room);
   rooms.delete(room.code);
 
   if (room.host) {
     room.host._room = null;
     room.host._role = null;
+    room.host._slot = 0;
   }
-  if (room.guest) {
-    const g = room.guest;
-    room.guest = null;
+  for (const g of room.guests.values()) {
+    if (!g) continue;
     g._room = null;
     g._role = null;
-    if (notifyGuest && g.readyState === WebSocket.OPEN) {
-      safeSend(g, 'LV|' + room.code + '|H');
+    g._slot = 0;
+    if (notifyGuests && g.readyState === WebSocket.OPEN) {
+      safeSend(g, 'LV|' + room.code + '|H|1');
       lobbySubscribers.add(g);
     }
   }
+  room.guests.clear();
   scheduleBroadcastRooms();
 }
 
@@ -234,20 +314,23 @@ function leaveCurrentRoom(ws) {
   const room = ws._room;
   if (!room) return;
   const role = ws._role;
+  const slot = ws._slot || 0;
   ws._room = null;
   ws._role = null;
+  ws._slot = 0;
 
   if (room.closed) return;
 
   if (role === 'H' && room.host === ws) {
     room.host = null;
     destroyRoom(room, true);
-  } else if (role === 'G' && room.guest === ws) {
-    room.guest = null;
-    room.pendingWorld = null;
+  } else if (role === 'G' && slot >= 2 && room.guests.get(slot) === ws) {
+    room.guests.delete(slot);
+    room.pendingWorlds.delete(slot);
+    room.pendingInputs.delete(slot);
     room.lastActivityMs = Date.now();
     if (room.host && room.host.readyState === WebSocket.OPEN) {
-      safeSend(room.host, 'LV|' + room.code + '|G');
+      safeSend(room.host, 'LV|' + room.code + '|G|' + slot);
     }
     scheduleBroadcastRooms();
   }
@@ -271,9 +354,12 @@ function forceDisconnect(ws) {
   cleanupSocket(ws);
   try {
     ws.terminate();
-  } catch {}
+  } catch {
+    // Ignore
+  }
 }
 
+// --- HTTP Server (/health) ---
 const server = http.createServer((req, res) => {
   const path = (req.url || '').split('?')[0];
   if (path === '/health' || path === '/') {
@@ -284,7 +370,7 @@ const server = http.createServer((req, res) => {
     }
     let playingRooms = 0;
     for (const r of rooms.values()) {
-      if (r.guest && r.guest.readyState === WebSocket.OPEN) playingRooms++;
+      if (countOpenGuests(r) > 0) playingRooms++;
     }
     const mem = process.memoryUsage();
     res.writeHead(200, {
@@ -294,7 +380,8 @@ const server = http.createServer((req, res) => {
     res.end(
       JSON.stringify({
         ok: true,
-        version: '2.2.0',
+        version: '3.0.0',
+        maxPlayersPerRoom: MAX_PLAYERS_PER_ROOM,
         mode: 'directory-signaling-first',
         rooms: rooms.size,
         playingRooms,
@@ -314,10 +401,11 @@ const server = http.createServer((req, res) => {
 server.keepAliveTimeout = 65000;
 server.headersTimeout = 66000;
 
+// --- WebSocket Server ---
 const wss = new WebSocketServer({
   server,
   maxPayload: MAX_PAYLOAD_BYTES,
-  perMessageDeflate: false,
+  perMessageDeflate: false, // Zero CPU compression overhead
   clientTracking: true,
   backlog: 511,
 });
@@ -334,6 +422,7 @@ wss.on('connection', (ws, req) => {
     return;
   }
 
+  // Low-latency socket tuning
   if (req && req.socket) {
     if (typeof req.socket.setNoDelay === 'function') req.socket.setNoDelay(true);
     if (typeof req.socket.setKeepAlive === 'function') req.socket.setKeepAlive(true, 10000);
@@ -347,6 +436,7 @@ wss.on('connection', (ws, req) => {
   ws._isAlive = true;
   ws._room = null;
   ws._role = null;
+  ws._slot = 0;
   ws._rlStart = Date.now();
   ws._rlRt = 0;
   ws._rlVoice = 0;
@@ -361,55 +451,70 @@ wss.on('connection', (ws, req) => {
 
   ws.on('message', (data, isBinary) => {
     ws._isAlive = true;
-    if (isBinary) return;
+    if (isBinary) return; // Text-only protocol
 
     const text = typeof data === 'string' ? data : data.toString('utf8');
     if (!text) return;
 
     const c0 = text.charCodeAt(0);
 
-    // Hot path 1: W (World state: Host -> Guest)
-    if (c0 === 87 && text.charCodeAt(1) === 124) {
+    // Hot path 1: W (World state: Host -> Guests 2..4)
+    if (c0 === 87 /* 'W' */ && text.charCodeAt(1) === 124 /* '|' */) {
       const room = ws._room;
       if (!room || room.closed || ws._role !== 'H') return;
       if (!checkRateLimit(ws, 'rt')) return;
       room.lastActivityMs = Date.now();
-      sendOrCoalesceState(room, false, text);
+      sendOrCoalesceWorldToGuests(room, text);
       return;
     }
 
-    // Hot path 2: I (Guest Input: Guest -> Host)
-    if (c0 === 73 && text.charCodeAt(1) === 124) {
+    // Hot path 2: I (Guest Input: Guest slot -> Host)
+    if (c0 === 73 /* 'I' */ && text.charCodeAt(1) === 124 /* '|' */) {
       const room = ws._room;
-      if (!room || room.closed || ws._role !== 'G') return;
+      if (!room || room.closed || ws._role !== 'G' || ws._slot < 2) return;
       if (!checkRateLimit(ws, 'rt')) return;
       room.lastActivityMs = Date.now();
-      sendOrCoalesceState(room, true, text);
+      sendOrCoalesceInputToHost(room, ws._slot, text);
       return;
     }
 
-    // Hot path 3: V (Live Voice / P2P signaling compat)
-    if (c0 === 86 && text.charCodeAt(1) === 124) {
+    // Hot path 3: V (Live Voice & EP punch: broadcast to all other peers in room)
+    if (c0 === 86 /* 'V' */ && text.charCodeAt(1) === 124 /* '|' */) {
       const room = ws._room;
       if (!room || room.closed) return;
-      if (!checkRateLimit(ws, 'v')) return;
+      const isEp = text.indexOf('__EP__:') !== -1;
+      if (!checkRateLimit(ws, isEp ? 'ctrl' : 'v')) return;
       room.lastActivityMs = Date.now();
-      if (ws._role === 'H') safeSendVoice(room.guest, text);
-      else if (ws._role === 'G') safeSendVoice(room.host, text);
+      const senderFn = isEp ? safeSend : safeSendVoice;
+      if (ws._role !== 'H' && room.host) {
+        senderFn(room.host, text);
+      }
+      for (const [slot, g] of room.guests.entries()) {
+        if (slot !== ws._slot) {
+          senderFn(g, text);
+        }
+      }
       return;
     }
 
     // Hot path 4: EP (Direct P2P STUN endpoint signaling)
-    if (c0 === 69 && text.charCodeAt(1) === 80 && text.charCodeAt(2) === 124) {
+    if (c0 === 69 /* 'E' */ && text.charCodeAt(1) === 80 /* 'P' */ && text.charCodeAt(2) === 124 /* '|' */) {
       const room = ws._room;
       if (!room || room.closed) return;
       if (!checkRateLimit(ws, 'ctrl')) return;
       room.lastActivityMs = Date.now();
-      if (ws._role === 'H') safeSend(room.guest, text);
-      else if (ws._role === 'G') safeSend(room.host, text);
+      if (ws._role !== 'H' && room.host) {
+        safeSend(room.host, text);
+      }
+      for (const [slot, g] of room.guests.entries()) {
+        if (slot !== ws._slot) {
+          safeSend(g, text);
+        }
+      }
       return;
     }
 
+    // Control messages
     if (!checkRateLimit(ws, 'ctrl')) return;
 
     const firstSep = text.indexOf('|');
@@ -465,18 +570,19 @@ wss.on('connection', (ws, req) => {
       const room = {
         code,
         host: ws,
-        guest: null,
+        guests: new Map(),
         hostName,
         night,
         passwordHash,
         lastActivityMs: Date.now(),
-        pendingWorld: null,
-        pendingInput: null,
+        pendingWorlds: new Map(),
+        pendingInputs: new Map(),
         closed: false,
       };
       rooms.set(code, room);
       ws._room = room;
       ws._role = 'H';
+      ws._slot = 1;
 
       safeSend(ws, 'CREATE_OK|' + code);
       scheduleBroadcastRooms();
@@ -486,7 +592,7 @@ wss.on('connection', (ws, req) => {
     if (cmd === 'JOIN') {
       const parts = text.split('|');
       const code = (parts[1] || '').trim().toUpperCase();
-      const guestName = sanitize(parts[2] || 'Güvenlik 2', 18) || 'Güvenlik 2';
+      const guestName = sanitize(parts[2] || 'Güvenlik', 18) || 'Güvenlik';
       const passwordHash = (parts[3] || '').trim().slice(0, 64);
 
       const room = rooms.get(code);
@@ -494,27 +600,39 @@ wss.on('connection', (ws, req) => {
         safeSend(ws, 'JOIN_ERR|' + code + '|NOT_FOUND');
         return;
       }
-      if (room.guest && room.guest !== ws && room.guest.readyState === WebSocket.OPEN) {
-        safeSend(ws, 'JOIN_ERR|' + code + '|ROOM_FULL');
-        return;
-      }
       if (room.passwordHash && room.passwordHash !== passwordHash) {
         safeSend(ws, 'JOIN_ERR|' + code + '|WRONG_PW');
+        return;
+      }
+
+      // Prune dead guest sockets before assigning a slot (2..4)
+      countOpenGuests(room);
+      let freeSlot = 0;
+      for (const s of GUEST_SLOTS) {
+        const cur = room.guests.get(s);
+        if (!cur || cur === ws || cur.readyState !== WebSocket.OPEN) {
+          freeSlot = s;
+          break;
+        }
+      }
+      if (freeSlot === 0) {
+        safeSend(ws, 'JOIN_ERR|' + code + '|ROOM_FULL');
         return;
       }
 
       leaveCurrentRoom(ws);
       lobbySubscribers.delete(ws);
 
-      room.guest = ws;
+      room.guests.set(freeSlot, ws);
       room.lastActivityMs = Date.now();
-      room.pendingWorld = null;
-      room.pendingInput = null;
+      room.pendingWorlds.delete(freeSlot);
+      room.pendingInputs.delete(freeSlot);
       ws._room = room;
       ws._role = 'G';
+      ws._slot = freeSlot;
 
-      safeSend(ws, 'JOIN_OK|' + code + '|' + guestName);
-      safeSend(room.host, 'JOIN_OK|' + code + '|' + guestName);
+      safeSend(ws, 'JOIN_OK|' + code + '|' + guestName + '|' + freeSlot);
+      safeSend(room.host, 'JOIN_OK|' + code + '|' + guestName + '|' + freeSlot);
       scheduleBroadcastRooms();
     }
   });
@@ -523,6 +641,7 @@ wss.on('connection', (ws, req) => {
   ws.on('error', () => cleanupSocket(ws));
 });
 
+// --- Coalesced State Flush Loop (16ms) ---
 const flushTimer = setInterval(() => {
   if (roomsWithPending.size === 0) return;
   for (const room of roomsWithPending) {
@@ -530,37 +649,40 @@ const flushTimer = setInterval(() => {
       roomsWithPending.delete(room);
       continue;
     }
-    if (room.pendingWorld !== null) {
-      const g = room.guest;
+    for (const [slot, msg] of room.pendingWorlds.entries()) {
+      const g = room.guests.get(slot);
       if (!g || g.readyState !== WebSocket.OPEN) {
-        room.pendingWorld = null;
+        room.pendingWorlds.delete(slot);
       } else if (g.bufferedAmount <= REALTIME_IMMEDIATE_LIMIT) {
-        const msg = room.pendingWorld;
-        room.pendingWorld = null;
+        room.pendingWorlds.delete(slot);
         try {
           g.send(msg, SEND_OPTS);
-        } catch {}
+        } catch {
+          // Ignore
+        }
       }
     }
-    if (room.pendingInput !== null) {
-      const h = room.host;
-      if (!h || h.readyState !== WebSocket.OPEN) {
-        room.pendingInput = null;
-      } else if (h.bufferedAmount <= REALTIME_IMMEDIATE_LIMIT) {
-        const msg = room.pendingInput;
-        room.pendingInput = null;
+    const h = room.host;
+    if (!h || h.readyState !== WebSocket.OPEN) {
+      room.pendingInputs.clear();
+    } else if (h.bufferedAmount <= REALTIME_IMMEDIATE_LIMIT) {
+      for (const [slot, msg] of room.pendingInputs.entries()) {
+        room.pendingInputs.delete(slot);
         try {
           h.send(msg, SEND_OPTS);
-        } catch {}
+        } catch {
+          // Ignore
+        }
       }
     }
-    if (room.pendingWorld === null && room.pendingInput === null) {
+    if (room.pendingWorlds.size === 0 && room.pendingInputs.size === 0) {
       roomsWithPending.delete(room);
     }
   }
 }, FLUSH_INTERVAL_MS);
 flushTimer.unref();
 
+// --- Heartbeat & Room Hygiene Loop (15s) ---
 const heartbeatTimer = setInterval(() => {
   const now = Date.now();
   for (const ws of wss.clients) {
@@ -577,7 +699,8 @@ const heartbeatTimer = setInterval(() => {
   }
   for (const room of rooms.values()) {
     const hostDead = !room.host || room.host.readyState !== WebSocket.OPEN;
-    const idleTooLong = now - room.lastActivityMs > ROOM_IDLE_TTL_MS && !room.guest;
+    const guestCount = countOpenGuests(room);
+    const idleTooLong = now - room.lastActivityMs > ROOM_IDLE_TTL_MS && guestCount === 0;
     if (hostDead || idleTooLong) {
       destroyRoom(room, true);
     }
@@ -585,6 +708,7 @@ const heartbeatTimer = setInterval(() => {
 }, HEARTBEAT_INTERVAL_MS);
 heartbeatTimer.unref();
 
+// --- Safety & Graceful Shutdown ---
 function shutdown(signal) {
   console.log(`Received ${signal}, shutting down cleanly...`);
   clearInterval(flushTimer);
@@ -613,5 +737,5 @@ process.on('unhandledRejection', (err) => {
 });
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`Nightscoop Directory & Signaling Server v2.2 listening on port ${PORT} (P2P-first, no quota)`);
+  console.log(`KRONOS-7 4-Player Directory & Signaling Server v3.0 listening on port ${PORT}`);
 });
